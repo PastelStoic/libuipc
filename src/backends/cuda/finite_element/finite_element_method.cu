@@ -347,6 +347,7 @@ void FiniteElementMethod::Impl::init(WorldVisitor& world)
     _build_base_constitution_infos();
     _build_on_host(world);
     _build_on_device();
+    _init_growth(world);
 
     // 2) Init event
     _init_base_constitutions();
@@ -1209,7 +1210,7 @@ void FiniteElementMethod::Impl::write_scene(WorldVisitor& world)
     if(growths.size() > 0)
     {
         growths.view().copy_to(h_growths.data());
-        cudaStreamSynchronize(cuda_tool::default_stream());
+        CUDA_TOOL_CHECK(cudaStreamSynchronize(cuda_tool::default_stream()));
     }
 
     auto geo_slots = world.scene().geometries();
@@ -1259,7 +1260,9 @@ bool FiniteElementMethod::Impl::dump(DumpInfo& info)
 
     return dump_xs.dump(fmt::format("{}q.{}", path, frame), xs)       //
            && dump_vs.dump(fmt::format("{}q_v.{}", path, frame), vs)  //
-           && dump_x_prevs.dump(fmt::format("{}q_prev.{}", path, frame), x_prevs);  //
+           && dump_x_prevs.dump(fmt::format("{}q_prev.{}", path, frame), x_prevs)  //
+           && (growths.size() == 0
+               || dump_growths.dump(fmt::format("{}q_growth.{}", path, frame), growths));
 }
 
 bool FiniteElementMethod::Impl::try_recover(RecoverInfo& info)
@@ -1269,7 +1272,9 @@ bool FiniteElementMethod::Impl::try_recover(RecoverInfo& info)
 
     return dump_xs.load(fmt::format("{}q.{}", path, frame))                //
            && dump_vs.load(fmt::format("{}q_v.{}", path, frame))           //
-           && dump_x_prevs.load(fmt::format("{}q_prev.{}", path, frame));  //
+           && dump_x_prevs.load(fmt::format("{}q_prev.{}", path, frame))  //
+           && (growths.size() == 0
+               || dump_growths.load(fmt::format("{}q_growth.{}", path, frame)));
 }
 
 void FiniteElementMethod::Impl::apply_recover(RecoverInfo& info)
@@ -1277,6 +1282,8 @@ void FiniteElementMethod::Impl::apply_recover(RecoverInfo& info)
     dump_xs.apply_to(xs);
     dump_vs.apply_to(vs);
     dump_x_prevs.apply_to(x_prevs);
+    if(growths.size() > 0)
+        dump_growths.apply_to(growths);
 }
 
 void FiniteElementMethod::Impl::clear_recover(RecoverInfo& info)
@@ -1284,6 +1291,7 @@ void FiniteElementMethod::Impl::clear_recover(RecoverInfo& info)
     dump_xs.clean_up();
     dump_vs.clean_up();
     dump_x_prevs.clean_up();
+    dump_growths.clean_up();
 }
 
 void FiniteElementMethod::Impl::set_dof_info(SizeT frame, IndexT dof_offset, IndexT dof_count)
@@ -1348,65 +1356,78 @@ void FiniteElementMethod::overwrite_xs(cuda_tool::CBufferView<Vector3> xs)
     m_impl.xs.view().copy_from(xs);
 }
 
-void FiniteElementMethod::Impl::update_growth(WorldVisitor& world)
+void FiniteElementMethod::Impl::_init_growth(WorldVisitor& world)
 {
+    // (its settings and starting growth, read once)
     auto geo_slots = world.scene().geometries();
     int  n         = (int)tets.size();
-
-    // (its settings and starting growth, read once)
-    if(!growth_read)
+    vector<Vector3> h_params(n, Vector3{0.0, 0.0, 1.0});
+    h_growths.assign(n, Matrix3x3::Identity());
+    bool some = false;
+    for(auto& info : geo_infos)
     {
-        growth_read = true;
-        vector<Vector3> h_params(n, Vector3{0.0, 0.0, 1.0});
-        h_growths.assign(n, Matrix3x3::Identity());
-        bool some = false;
-        for(auto& info : geo_infos)
+        if(info.dim_uid.dim != 3)
+            continue;
+        auto* sc = geo_slots[info.geo_slot_index]->geometry().as<geometry::SimplicialComplex>();
+        if(!sc)
+            continue;
+        auto limit = sc->tetrahedra().find<Float>("growth_limit");
+        if(!limit)
+            continue;
+        auto half  = sc->tetrahedra().find<Float>("growth_half_life");
+        auto most  = sc->tetrahedra().find<Float>("stiffening");
+        auto start = sc->tetrahedra().find<Matrix3x3>("growth");
+        // (only StableNeoHookean3D reads the stiffness factor)
+        UIPC_ASSERT(!most || info.dim_uid.uid == 10,
+                    "stiffening: only StableNeoHookean3D (uid 10) stiffens; this geometry's constitution is uid {}",
+                    info.dim_uid.uid);
+        auto L = limit->view();
+        UIPC_ASSERT(L.size() == info.primitive_count, "growth_limit: one per tetrahedron");
+        for(SizeT k = 0; k < L.size(); ++k)
         {
-            if(info.dim_uid.dim != 3)
-                continue;
-            auto* sc = geo_slots[info.geo_slot_index]->geometry().as<geometry::SimplicialComplex>();
-            if(!sc)
-                continue;
-            auto limit = sc->tetrahedra().find<Float>("growth_limit");
-            if(!limit)
-                continue;
-            auto half  = sc->tetrahedra().find<Float>("growth_half_life");
-            auto most  = sc->tetrahedra().find<Float>("stiffening");
-            auto start = sc->tetrahedra().find<Matrix3x3>("growth");
-            auto L     = limit->view();
-            UIPC_ASSERT(L.size() == info.primitive_count, "growth_limit: one per tetrahedron");
-            for(SizeT k = 0; k < L.size(); ++k)
+            auto  I = info.primitive_offset + k;
+            Float h = half ? half->view()[k] : 0.0;
+            Float m = most ? most->view()[k] : 1.0;
+            UIPC_ASSERT(L[k] > 1.0 && h >= 0.0 && m >= 1.0,
+                        "growth: limit {} must be > 1, half life {} >= 0, stiffening {} >= 1",
+                        L[k], h, m);
+            h_params[I] = Vector3{L[k], h, m};
+            if(start)
             {
-                auto  I = info.primitive_offset + k;
-                Float h = half ? half->view()[k] : 0.0;
-                Float m = most ? most->view()[k] : 1.0;
-                UIPC_ASSERT(L[k] > 1.0 && h >= 0.0 && m >= 1.0,
-                            "growth: limit {} must be > 1, half life {} >= 0, stiffening {} >= 1",
-                            L[k], h, m);
-                h_params[I] = Vector3{L[k], h, m};
-                if(start)
-                    h_growths[I] = start->view()[k];
+                const Matrix3x3& G = start->view()[k];
+                // (symmetric, eigenvalues >= 1: the kernel's eigen-solver assumes it)
+                Eigen::SelfAdjointEigenSolver<Matrix3x3> eig(G);
+                UIPC_ASSERT((G - G.transpose()).cwiseAbs().maxCoeff() <= 1e-9 * G.cwiseAbs().maxCoeff()
+                                && eig.eigenvalues().minCoeff() >= 1.0 - 1e-9,
+                            "growth: a tetrahedron's starting growth must be symmetric with eigenvalues >= 1");
+                h_growths[I] = G;
             }
-            some = true;
         }
-        if(some)
-        {
-            growth_params.resize(n);
-            growth_params.view().copy_from(h_params.data());
-            growths.resize(n);
-            growths.view().copy_from(h_growths.data());
-            vector<Float> ones(n, 1.0);
-            stiffs.resize(n);
-            stiffs.view().copy_from(ones.data());
-            cudaStreamSynchronize(cuda_tool::default_stream());
-        }
+        some = true;
     }
+    if(!some)
+        return;
+    growth_params.resize(n);
+    growth_params.view().copy_from(h_params.data());
+    growths.resize(n);
+    growths.view().copy_from(h_growths.data());
+    vector<Float> ones(n, 1.0);
+    stiffs.resize(n);
+    stiffs.view().copy_from(ones.data());
+    CUDA_TOOL_CHECK(cudaStreamSynchronize(cuda_tool::default_stream()));
+}
+
+void FiniteElementMethod::Impl::update_growth(WorldVisitor& world)
+{
     if(growth_params.size() == 0)
         return;
-
+    int   n  = (int)tets.size();
     Float dt = world.scene().config().find<Float>("dt")->view()[0];
-    auto  k  = FEMGrowth_step_kernel;
-    k<<<cuda_tool::best_grid_dim(n, k), cuda_tool::best_block_dim(k), 0, cuda_tool::default_stream()>>>(
+    // (nothing of the last step may still be reading the rest shape, on the
+    // solver's own streams, which don't wait for this one)
+    CUDA_TOOL_CHECK(cudaDeviceSynchronize());
+    // (one-warp blocks: a long FP64 computation per tet, spread over the SMs)
+    FEMGrowth_step_kernel<<<cuda_tool::spread_grid_dim(n), cuda_tool::spread_block_dim, 0, cuda_tool::default_stream()>>>(
         tets.view(),
         xs.view(),
         x_bars.view(),
@@ -1417,8 +1438,9 @@ void FiniteElementMethod::Impl::update_growth(WorldVisitor& world)
         stiffs.view(),
         dt,
         n);
+    CUDA_TOOL_CHECK(cudaGetLastError());
     // (before the step's solve reads them, on its own streams)
-    cudaStreamSynchronize(cuda_tool::default_stream());
+    CUDA_TOOL_CHECK(cudaStreamSynchronize(cuda_tool::default_stream()));
 }
 
 }  // namespace uipc::backend::cuda

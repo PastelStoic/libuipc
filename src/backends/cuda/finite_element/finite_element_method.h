@@ -195,14 +195,15 @@ class FiniteElementMethod final : public SimSystem
         // Growth: soft tissue that grows where it's stretched past a limit
         // and shrinks back once let go, and stiffens as it stretches.
         // A tet geometry opts in with these attributes on its tetrahedra,
-        // read once, at the first step:
+        // read once, at init (later changes to them are ignored):
         //  - "growth_limit" (Float, > 1): the most a tet stretches; past it,
         //    it grows instead. Its stiffness also peaks here.
         //  - "growth_half_life" (Float, s, optional): its growth halves (in
         //    log) every this long; 0 or none: it never shrinks back.
         //  - "stiffening" (Float, >= 1, optional): its stiffness's multiplier
         //    at growth_limit, rising evenly in log from 1 unstretched.
-        //  - "growth" (Matrix3x3, optional): its growth to start with.
+        //  - "growth" (Matrix3x3, optional): its growth to start with
+        //    (symmetric, eigenvalues >= 1).
         // Each tet's growth G (symmetric, eigenvalues >= 1) acts on its
         // original rest edges: rest shape G * Dm. At the start of each step,
         // from the positions then, on the GPU:
@@ -212,10 +213,14 @@ class FiniteElementMethod final : public SimSystem
         //     volume against G is up (pulled, not pushed), G grows along those
         //     directions just enough to bring them back to the limit;
         //  3. its rest matrix and volume rebuilt from G;
-        //  4. its stiffness factor (stiffs) from its largest stretch left.
-        // G is written back to "growth" when the scene is retrieved.
+        //  4. its stiffness factor (stiffs) from its largest stretch left
+        //     (StableNeoHookean3D only: other constitutions can't stiffen).
+        // G is written back to "growth" when the scene is retrieved, on every
+        // tet geometry that has the attribute (the identity where it doesn't
+        // grow), and is saved and restored by dump and recover. Masses stay
+        // as made: growth stretches flesh, it doesn't add any.
+        void _init_growth(WorldVisitor& world);
         void update_growth(WorldVisitor& world);
-        bool                               growth_read = false;
         vector<Matrix3x3>                  h_growths;
         cuda_tool::DeviceBuffer<Matrix3x3> growths;
         cuda_tool::DeviceBuffer<Vector3>   growth_params;  // (limit, half life, stiffening)
@@ -351,6 +356,7 @@ class FiniteElementMethod final : public SimSystem
         BufferDump dump_xs;       // Positions
         BufferDump dump_x_prevs;  // Positions at last frame
         BufferDump dump_vs;       // Velocities
+        BufferDump dump_growths;  // Growth (update_growth)
 
         // Dof Info:
 
