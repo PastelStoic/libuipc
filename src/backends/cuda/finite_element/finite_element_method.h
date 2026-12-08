@@ -191,6 +191,15 @@ class FiniteElementMethod final : public SimSystem
         void _init_diff_reporters();
 
         void write_scene(WorldVisitor& world);
+
+        // Growth: a tet geometry may carry a "growth" attribute
+        // on its tetrahedra (Matrix3x3, acting on the tet's original rest
+        // edges). Each step its rest shape is rebuilt as growth * original:
+        // the rest matrices and rest volumes every 3D constitution reads.
+        // A body without the attribute keeps its original rest shape.
+        void update_growth(WorldVisitor& world);
+        vector<Matrix3x3>                  h_growths;
+        cuda_tool::DeviceBuffer<Matrix3x3> growths;
         bool dump(DumpInfo& info);
         bool try_recover(RecoverInfo& info);
         void apply_recover(RecoverInfo& info);

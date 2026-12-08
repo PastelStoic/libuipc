@@ -121,6 +121,25 @@ namespace
                            tet[3]);
         rest_volumes(i) = V;
     }
+    // (growth: a tet's rest shape is its growth times its original rest edges)
+    __global__ void FiniteElementMethod_grow_kernel(cuda_tool::BufferView<Vector4i>  tets,
+                                                    cuda_tool::BufferView<Vector3>   x_bars,
+                                                    cuda_tool::BufferView<Matrix3x3> growths,
+                                                    cuda_tool::BufferView<Matrix3x3> Dm_invs,
+                                                    cuda_tool::BufferView<Float> rest_volumes,
+                                                    int                          n)
+    {
+        int i = blockIdx.x * blockDim.x + threadIdx.x;
+        if(i >= n)
+            return;
+        const Vector4i& tet = tets(i);
+        Matrix3x3       Dm  = growths(i)
+                       * fem::Ds(x_bars(tet[0]), x_bars(tet[1]), x_bars(tet[2]), x_bars(tet[3]));
+        Float V = Dm.determinant() / 6.0;
+        UIPC_KERNEL_ASSERT(V > 0.0, "Grown tetrahedron %d has volume %f", i, V);
+        Dm_invs(i)      = Dm.inverse();
+        rest_volumes(i) = V;
+    }
 }  // namespace
 
 REGISTER_SIM_SYSTEM(FiniteElementMethod);
@@ -1201,4 +1220,38 @@ void FiniteElementMethod::overwrite_xs(cuda_tool::CBufferView<Vector3> xs)
 {
     m_impl.xs.view().copy_from(xs);
 }
+
+void FiniteElementMethod::Impl::update_growth(WorldVisitor& world)
+{
+    auto geo_slots = world.scene().geometries();
+    bool any       = false;
+    for(auto& info : geo_infos)
+    {
+        if(info.dim_uid.dim != 3)
+            continue;
+        auto* sc = geo_slots[info.geo_slot_index]->geometry().as<geometry::SimplicialComplex>();
+        if(!sc)
+            continue;
+        auto g = sc->tetrahedra().find<Matrix3x3>("growth");
+        if(!g)
+            continue;
+        if(!any)
+        {
+            h_growths.assign(tets.size(), Matrix3x3::Identity());
+            any = true;
+        }
+        auto v = g->view();
+        UIPC_ASSERT(v.size() == info.primitive_count, "growth: one per tetrahedron");
+        std::copy(v.begin(), v.end(), h_growths.begin() + info.primitive_offset);
+    }
+    if(!any)
+        return;
+    growths.resize(h_growths.size());
+    growths.view().copy_from(h_growths.data());
+    auto k = FiniteElementMethod_grow_kernel;
+    int  n = (int)tets.size();
+    k<<<cuda_tool::best_grid_dim(n, k), cuda_tool::best_block_dim(k), 0, nullptr>>>(
+        tets.view(), x_bars.view(), growths.view(), Dm3x3_invs.view(), rest_volumes.view(), n);
+}
+
 }  // namespace uipc::backend::cuda

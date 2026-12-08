@@ -69,6 +69,8 @@ void FiniteElementAnimator::do_init()
 
 void FiniteElementAnimator::do_step()
 {
+    // (growth: rest shapes from this step's "growth" attributes)
+    m_impl.fem().update_growth(world());
     m_impl.step();
 }
 
