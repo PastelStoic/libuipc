@@ -191,16 +191,64 @@ namespace
         const Float half = par(1), most = par(2);
 
         const Vector4i& tet = tets(i);
-        Matrix3x3       Dm0 = fem::Ds(x_bars(tet[0]), x_bars(tet[1]), x_bars(tet[2]), x_bars(tet[3]));
-        Matrix3x3       Dm0_inv = Dm0.inverse();
+        Matrix3x3       G   = growths(i);
+        const bool      was = (G - Matrix3x3::Identity()).cwiseAbs().maxCoeff() > 0.0;
+        // (an ungrown tet's rest shape is still as made, so its rest matrix
+        // and volume are read, not rebuilt from x_bars)
+        Matrix3x3 Dm0_inv;
+        Float     V0;
+        if(was)
+        {
+            Matrix3x3 Dm0 = fem::Ds(x_bars(tet[0]), x_bars(tet[1]), x_bars(tet[2]), x_bars(tet[3]));
+            Dm0_inv = Dm0.inverse();
+            V0      = Dm0.determinant() / 6.0;
+        }
+        else
+        {
+            Dm0_inv = Dm_invs(i);
+            V0      = rest_volumes(i);
+        }
         Matrix3x3 F = fem::Ds(xs(tet[0]), xs(tet[1]), xs(tet[2]), xs(tet[3])) * Dm0_inv;
         Matrix3x3 C = F.transpose() * F;
 
-        Matrix3x3 G  = growths(i);
+        // (most tets: ungrown, and no stretch can be past the limit (C's
+        // largest eigenvalue is at most its largest absolute row sum): it
+        // stays ungrown, nothing to write but its stiffness)
+        if(!was)
+        {
+            Float bound = fmax(fabs(C(0, 0)) + fabs(C(0, 1)) + fabs(C(0, 2)),
+                               fmax(fabs(C(1, 0)) + fabs(C(1, 1)) + fabs(C(1, 2)),
+                                    fabs(C(2, 0)) + fabs(C(2, 1)) + fabs(C(2, 2))));
+            if(bound <= limit * limit)
+            {
+                if(most != 1.0)
+                {
+                    // (C's largest eigenvalue in closed form, trigonometric)
+                    Float lmax;
+                    Float p1 = C(0, 1) * C(0, 1) + C(0, 2) * C(0, 2) + C(1, 2) * C(1, 2);
+                    Float q3 = C.trace() / 3.0;
+                    if(p1 == 0.0)
+                        lmax = C.diagonal().maxCoeff();
+                    else
+                    {
+                        Float a = C(0, 0) - q3, b = C(1, 1) - q3, c = C(2, 2) - q3;
+                        Float p = sqrt((a * a + b * b + c * c + 2.0 * p1) / 6.0);
+                        Float r = ((C - q3 * Matrix3x3::Identity()) / p).determinant() / 2.0;
+                        r       = fmin(1.0, fmax(-1.0, r));
+                        lmax    = q3 + 2.0 * p * cos(acos(r) / 3.0);
+                    }
+                    Float stretch = sqrt(fmax(lmax, 0.0));
+                    Float u = fmin(1.0, fmax(0.0, (stretch - 1.0) / (limit - 1.0)));
+                    stiffs(i) = pow(most, u);
+                }
+                return;
+            }
+        }
+
         Matrix3x3 Gi = Matrix3x3::Identity();
         Vector3   w;
         Matrix3x3 V;
-        bool grown = (G - Matrix3x3::Identity()).cwiseAbs().maxCoeff() > 0.0;
+        bool      grown = was;
 
         // 1. relax
         if(grown)
@@ -239,11 +287,14 @@ namespace
             Ce    = Gi * C * Gi;
             FEMGrowth_sym_eig(Ce, e, U);
         }
-        growths(i) = G;
-
-        // 3. its rest shape: G * Dm0, so (G Dm0)^-1 = Dm0^-1 G^-1
-        Dm_invs(i)      = Dm0_inv * Gi;
-        rest_volumes(i) = Dm0.determinant() / 6.0 * (grown ? G.determinant() : 1.0);
+        // 3. its rest shape: G * Dm0, so (G Dm0)^-1 = Dm0^-1 G^-1 (left as
+        // made if it was and is ungrown)
+        if(was || grown)
+        {
+            growths(i)      = G;
+            Dm_invs(i)      = Dm0_inv * Gi;
+            rest_volumes(i) = V0 * (grown ? G.determinant() : 1.0);
+        }
 
         // 4. its stiffness factor from its largest stretch left
         Float stretch = sqrt(fmax(e.maxCoeff(), 0.0));
@@ -1283,7 +1334,17 @@ void FiniteElementMethod::Impl::apply_recover(RecoverInfo& info)
     dump_vs.apply_to(vs);
     dump_x_prevs.apply_to(x_prevs);
     if(growths.size() > 0)
+    {
         dump_growths.apply_to(growths);
+        // (every rest shape back to as made: the next step's growth rebuilds
+        // the grown ones from the restored growth, and leaves the rest as made)
+        auto k = FiniteElementMethod_build_on_device_k3_kernel;
+        int  n = (int)tets.size();
+        k<<<cuda_tool::best_grid_dim(n, k), cuda_tool::best_block_dim(k), 0, cuda_tool::default_stream()>>>(
+            tets.view(), x_bars.view(), Dm3x3_invs.view(), rest_volumes.view(), n);
+        CUDA_TOOL_CHECK(cudaGetLastError());
+        CUDA_TOOL_CHECK(cudaStreamSynchronize(cuda_tool::default_stream()));
+    }
 }
 
 void FiniteElementMethod::Impl::clear_recover(RecoverInfo& info)
