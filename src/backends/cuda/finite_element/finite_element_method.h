@@ -192,25 +192,34 @@ class FiniteElementMethod final : public SimSystem
 
         void write_scene(WorldVisitor& world);
 
-        // Growth: a tet geometry may carry a "growth" attribute
-        // on its tetrahedra (Matrix3x3, acting on the tet's original rest
-        // edges). Each step its rest shape is rebuilt as growth * original:
-        // the rest matrices and rest volumes every 3D constitution reads.
-        // A body without the attribute keeps its original rest shape.
+        // Growth: soft tissue that grows where it's stretched past a limit
+        // and shrinks back once let go, and stiffens as it stretches.
+        // A tet geometry opts in with these attributes on its tetrahedra,
+        // read once, at the first step:
+        //  - "growth_limit" (Float, > 1): the most a tet stretches; past it,
+        //    it grows instead. Its stiffness also peaks here.
+        //  - "growth_half_life" (Float, s, optional): its growth halves (in
+        //    log) every this long; 0 or none: it never shrinks back.
+        //  - "stiffening" (Float, >= 1, optional): its stiffness's multiplier
+        //    at growth_limit, rising evenly in log from 1 unstretched.
+        //  - "growth" (Matrix3x3, optional): its growth to start with.
+        // Each tet's growth G (symmetric, eigenvalues >= 1) acts on its
+        // original rest edges: rest shape G * Dm. At the start of each step,
+        // from the positions then, on the GPU:
+        //  1. relax: G's eigenvalues to the power 2^(-dt / half life), none
+        //     below 1, within 0.1 % of 1 taken as 1;
+        //  2. cap: where the tet's stretch against G passes the limit and its
+        //     volume against G is up (pulled, not pushed), G grows along those
+        //     directions just enough to bring them back to the limit;
+        //  3. its rest matrix and volume rebuilt from G;
+        //  4. its stiffness factor (stiffs) from its largest stretch left.
+        // G is written back to "growth" when the scene is retrieved.
         void update_growth(WorldVisitor& world);
+        bool                               growth_read = false;
         vector<Matrix3x3>                  h_growths;
         cuda_tool::DeviceBuffer<Matrix3x3> growths;
-
-        // Stiffening: a tet geometry may carry a "stiffening"
-        // attribute on its tetrahedra (Vector2: the most its stiffness is
-        // multiplied by, and the stretch where it gets there). At the start
-        // of each step, after growth, each tet's stiffness factor is set from
-        // its largest stretch then (against its grown rest shape): 1
-        // unstretched, rising evenly in log to the most at that stretch, no
-        // further past it. Read by StableNeoHookean3D (stiffs).
-        bool                             stiffening_read = false;
-        cuda_tool::DeviceBuffer<Vector2> stiffenings;
-        cuda_tool::DeviceBuffer<Float>   stiffs;
+        cuda_tool::DeviceBuffer<Vector3>   growth_params;  // (limit, half life, stiffening)
+        cuda_tool::DeviceBuffer<Float>     stiffs;  // (read by StableNeoHookean3D)
         bool dump(DumpInfo& info);
         bool try_recover(RecoverInfo& info);
         void apply_recover(RecoverInfo& info);

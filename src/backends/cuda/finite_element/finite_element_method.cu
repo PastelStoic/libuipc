@@ -121,63 +121,134 @@ namespace
                            tet[3]);
         rest_volumes(i) = V;
     }
-    // (growth: a tet's rest shape is its growth times its original rest edges)
-    __global__ void FiniteElementMethod_grow_kernel(cuda_tool::BufferView<Vector4i>  tets,
-                                                    cuda_tool::BufferView<Vector3>   x_bars,
-                                                    cuda_tool::BufferView<Matrix3x3> growths,
-                                                    cuda_tool::BufferView<Matrix3x3> Dm_invs,
-                                                    cuda_tool::BufferView<Float> rest_volumes,
-                                                    int                          n)
+    // (growth: a symmetric 3x3 as V diag(w) V^T, by cyclic Jacobi rotations:
+    // exact to rounding for repeated eigenvalues (a growth near the
+    // identity), where closed-form solvers lose their eigenvectors)
+    __device__ void FEMGrowth_sym_eig(Matrix3x3 A, Vector3& w, Matrix3x3& V)
     {
-        int i = blockIdx.x * blockDim.x + threadIdx.x;
-        if(i >= n)
-            return;
-        const Vector4i& tet = tets(i);
-        Matrix3x3       Dm  = growths(i)
-                       * fem::Ds(x_bars(tet[0]), x_bars(tet[1]), x_bars(tet[2]), x_bars(tet[3]));
-        Float V = Dm.determinant() / 6.0;
-        UIPC_KERNEL_ASSERT(V > 0.0, "Grown tetrahedron %d has volume %f", i, V);
-        Dm_invs(i)      = Dm.inverse();
-        rest_volumes(i) = V;
-    }
-
-    // (the largest eigenvalue of a symmetric 3x3, in closed form)
-    __device__ Float FiniteElementMethod_largest_eigenvalue(const Matrix3x3& A)
-    {
-        Float p1 = A(0, 1) * A(0, 1) + A(0, 2) * A(0, 2) + A(1, 2) * A(1, 2);
-        if(p1 <= 1e-30)
-            return fmax(A(0, 0), fmax(A(1, 1), A(2, 2)));
-        Float q  = A.trace() / 3.0;
-        Float p2 = (A(0, 0) - q) * (A(0, 0) - q) + (A(1, 1) - q) * (A(1, 1) - q)
-                   + (A(2, 2) - q) * (A(2, 2) - q) + 2.0 * p1;
-        Float     p = sqrt(p2 / 6.0);
-        Matrix3x3 B = (A - q * Matrix3x3::Identity()) / p;
-        Float     r = fmin(1.0, fmax(-1.0, B.determinant() / 2.0));
-        return q + 2.0 * p * cos(acos(r) / 3.0);
-    }
-
-    // (stiffening: each tet's stiffness factor from its largest stretch now)
-    __global__ void FiniteElementMethod_stiffen_kernel(cuda_tool::BufferView<Vector4i>  tets,
-                                                       cuda_tool::BufferView<Vector3>   xs,
-                                                       cuda_tool::BufferView<Matrix3x3> Dm_invs,
-                                                       cuda_tool::BufferView<Vector2>   stiffenings,
-                                                       cuda_tool::BufferView<Float>     stiffs,
-                                                       int                              n)
-    {
-        int i = blockIdx.x * blockDim.x + threadIdx.x;
-        if(i >= n)
-            return;
-        const Vector2& most = stiffenings(i);
-        if(most(0) == 1.0)
+        V.setIdentity();
+        for(int sweep = 0; sweep < 16; ++sweep)
         {
-            stiffs(i) = 1.0;
-            return;
+            Float off = A(0, 1) * A(0, 1) + A(0, 2) * A(0, 2) + A(1, 2) * A(1, 2);
+            Float on  = A(0, 0) * A(0, 0) + A(1, 1) * A(1, 1) + A(2, 2) * A(2, 2);
+            if(off <= 1e-32 * on)
+                break;
+            for(int p = 0; p < 2; ++p)
+            {
+                for(int q = p + 1; q < 3; ++q)
+                {
+                    Float apq = A(p, q);
+                    if(apq == 0.0)
+                        continue;
+                    // (the rotation in (p, q) that zeroes A(p, q))
+                    Float theta = (A(q, q) - A(p, p)) / (2.0 * apq);
+                    Float t = (theta >= 0.0 ? 1.0 : -1.0) / (fabs(theta) + sqrt(theta * theta + 1.0));
+                    Float c = 1.0 / sqrt(t * t + 1.0);
+                    Float s = t * c;
+                    for(int k = 0; k < 3; ++k)
+                    {
+                        Float akp = A(k, p), akq = A(k, q);
+                        A(k, p) = c * akp - s * akq;
+                        A(k, q) = s * akp + c * akq;
+                    }
+                    for(int k = 0; k < 3; ++k)
+                    {
+                        Float apk = A(p, k), aqk = A(q, k);
+                        A(p, k) = c * apk - s * aqk;
+                        A(q, k) = s * apk + c * aqk;
+                    }
+                    for(int k = 0; k < 3; ++k)
+                    {
+                        Float vkp = V(k, p), vkq = V(k, q);
+                        V(k, p) = c * vkp - s * vkq;
+                        V(k, q) = s * vkp + c * vkq;
+                    }
+                }
+            }
         }
+        w = A.diagonal();
+    }
+
+    // (growth: one step of each growing tet, FiniteElementMethod.h's Growth)
+    __global__ void FEMGrowth_step_kernel(cuda_tool::BufferView<Vector4i>  tets,
+                                          cuda_tool::BufferView<Vector3>   xs,
+                                          cuda_tool::BufferView<Vector3>   x_bars,
+                                          cuda_tool::BufferView<Vector3>   params,
+                                          cuda_tool::BufferView<Matrix3x3> growths,
+                                          cuda_tool::BufferView<Matrix3x3> Dm_invs,
+                                          cuda_tool::BufferView<Float>     rest_volumes,
+                                          cuda_tool::BufferView<Float>     stiffs,
+                                          Float                            dt,
+                                          int                              n)
+    {
+        int i = blockIdx.x * blockDim.x + threadIdx.x;
+        if(i >= n)
+            return;
+        const Vector3& par   = params(i);
+        const Float    limit = par(0);
+        if(limit <= 0.0)
+            return;  // (not growing: its rest shape is left as made, its stiffness factor 1)
+        const Float half = par(1), most = par(2);
+
         const Vector4i& tet = tets(i);
-        Matrix3x3 F = fem::Ds(xs(tet[0]), xs(tet[1]), xs(tet[2]), xs(tet[3])) * Dm_invs(i);
-        Float     stretch = sqrt(fmax(FiniteElementMethod_largest_eigenvalue(F.transpose() * F), 0.0));
-        Float     u = fmin(1.0, fmax(0.0, (stretch - 1.0) / (most(1) - 1.0)));
-        stiffs(i)   = pow(most(0), u);
+        Matrix3x3       Dm0 = fem::Ds(x_bars(tet[0]), x_bars(tet[1]), x_bars(tet[2]), x_bars(tet[3]));
+        Matrix3x3       Dm0_inv = Dm0.inverse();
+        Matrix3x3 F = fem::Ds(xs(tet[0]), xs(tet[1]), xs(tet[2]), xs(tet[3])) * Dm0_inv;
+        Matrix3x3 C = F.transpose() * F;
+
+        Matrix3x3 G  = growths(i);
+        Matrix3x3 Gi = Matrix3x3::Identity();
+        Vector3   w;
+        Matrix3x3 V;
+        bool grown = (G - Matrix3x3::Identity()).cwiseAbs().maxCoeff() > 0.0;
+
+        // 1. relax
+        if(grown)
+        {
+            FEMGrowth_sym_eig(G, w, V);
+            Float q = half > 0.0 ? exp2(-dt / half) : 1.0;
+            for(int k = 0; k < 3; ++k)
+            {
+                Float g = pow(fmax(w(k), 1.0), q);
+                w(k)    = g < 1.001 ? 1.0 : g;
+            }
+            grown = w.maxCoeff() > 1.0;
+            G     = grown ? Matrix3x3(V * w.asDiagonal() * V.transpose()) : Matrix3x3::Identity();
+            if(grown)
+                Gi = V * w.cwiseInverse().asDiagonal() * V.transpose();
+        }
+
+        // 2. cap: only where it's pulled (its volume against G up)
+        Matrix3x3 Ce = Gi * C * Gi;
+        Vector3   e;
+        Matrix3x3 U;
+        FEMGrowth_sym_eig(Ce, e, U);
+        if(e.maxCoeff() > limit * limit && Ce.determinant() > 1.0)
+        {
+            Vector3 h;
+            for(int k = 0; k < 3; ++k)
+                h(k) = fmax(sqrt(fmax(e(k), 0.0)) / limit, 1.0);
+            Matrix3x3 HG = U * h.asDiagonal() * U.transpose() * G;
+            // (the new G: HG's stretch, so symmetric again)
+            FEMGrowth_sym_eig(HG.transpose() * HG, w, V);
+            for(int k = 0; k < 3; ++k)
+                w(k) = sqrt(fmax(w(k), 1.0));
+            G     = V * w.asDiagonal() * V.transpose();
+            Gi    = V * w.cwiseInverse().asDiagonal() * V.transpose();
+            grown = true;
+            Ce    = Gi * C * Gi;
+            FEMGrowth_sym_eig(Ce, e, U);
+        }
+        growths(i) = G;
+
+        // 3. its rest shape: G * Dm0, so (G Dm0)^-1 = Dm0^-1 G^-1
+        Dm_invs(i)      = Dm0_inv * Gi;
+        rest_volumes(i) = Dm0.determinant() / 6.0 * (grown ? G.determinant() : 1.0);
+
+        // 4. its stiffness factor from its largest stretch left
+        Float stretch = sqrt(fmax(e.maxCoeff(), 0.0));
+        Float u       = fmin(1.0, fmax(0.0, (stretch - 1.0) / (limit - 1.0)));
+        stiffs(i)     = most == 1.0 ? 1.0 : pow(most, u);
     }
 }  // namespace
 
@@ -1135,6 +1206,11 @@ void FiniteElementMethod::Impl::_download_geometry_to_host()
 void FiniteElementMethod::Impl::write_scene(WorldVisitor& world)
 {
     _download_geometry_to_host();
+    if(growths.size() > 0)
+    {
+        growths.view().copy_to(h_growths.data());
+        cudaStreamSynchronize(cuda_tool::default_stream());
+    }
 
     auto geo_slots = world.scene().geometries();
 
@@ -1155,7 +1231,19 @@ void FiniteElementMethod::Impl::write_scene(WorldVisitor& world)
         UIPC_ASSERT(pos_view.size() == src_pos_span.size(), "position size mismatching");
         std::copy(src_pos_span.begin(), src_pos_span.end(), pos_view.begin());
 
-        // 2) write primitives back
+        // 2) its growth back (update_growth), for the script to read
+        if(growths.size() > 0 && info.dim_uid.dim == 3)
+        {
+            if(auto g = sc->tetrahedra().find<Matrix3x3>("growth"))
+            {
+                auto dst = geometry::view(*g);
+                std::copy(h_growths.begin() + info.primitive_offset,
+                          h_growths.begin() + info.primitive_offset + info.primitive_count,
+                          dst.begin());
+            }
+        }
+
+        // 3) write primitives back
         // TODO:
         // Now there is no topology modification, so no need to write back
         // In the future, we may need to write back the topology if the topology is modified
@@ -1263,42 +1351,15 @@ void FiniteElementMethod::overwrite_xs(cuda_tool::CBufferView<Vector3> xs)
 void FiniteElementMethod::Impl::update_growth(WorldVisitor& world)
 {
     auto geo_slots = world.scene().geometries();
-    bool any       = false;
-    for(auto& info : geo_infos)
-    {
-        if(info.dim_uid.dim != 3)
-            continue;
-        auto* sc = geo_slots[info.geo_slot_index]->geometry().as<geometry::SimplicialComplex>();
-        if(!sc)
-            continue;
-        auto g = sc->tetrahedra().find<Matrix3x3>("growth");
-        if(!g)
-            continue;
-        if(!any)
-        {
-            h_growths.assign(tets.size(), Matrix3x3::Identity());
-            any = true;
-        }
-        auto v = g->view();
-        UIPC_ASSERT(v.size() == info.primitive_count, "growth: one per tetrahedron");
-        std::copy(v.begin(), v.end(), h_growths.begin() + info.primitive_offset);
-    }
-    int n = (int)tets.size();
-    if(any)
-    {
-        growths.resize(h_growths.size());
-        growths.view().copy_from(h_growths.data());
-        auto k = FiniteElementMethod_grow_kernel;
-        k<<<cuda_tool::best_grid_dim(n, k), cuda_tool::best_block_dim(k), 0, nullptr>>>(
-            tets.view(), x_bars.view(), growths.view(), Dm3x3_invs.view(), rest_volumes.view(), n);
-    }
+    int  n         = (int)tets.size();
 
-    // (stiffening: its settings read once, the first step)
-    if(!stiffening_read)
+    // (its settings and starting growth, read once)
+    if(!growth_read)
     {
-        stiffening_read = true;
-        vector<Vector2> h(tets.size(), Vector2{1.0, 2.0});
-        bool            some = false;
+        growth_read = true;
+        vector<Vector3> h_params(n, Vector3{0.0, 0.0, 1.0});
+        h_growths.assign(n, Matrix3x3::Identity());
+        bool some = false;
         for(auto& info : geo_infos)
         {
             if(info.dim_uid.dim != 3)
@@ -1306,29 +1367,58 @@ void FiniteElementMethod::Impl::update_growth(WorldVisitor& world)
             auto* sc = geo_slots[info.geo_slot_index]->geometry().as<geometry::SimplicialComplex>();
             if(!sc)
                 continue;
-            auto s = sc->tetrahedra().find<Vector2>("stiffening");
-            if(!s)
+            auto limit = sc->tetrahedra().find<Float>("growth_limit");
+            if(!limit)
                 continue;
-            auto v = s->view();
-            UIPC_ASSERT(v.size() == info.primitive_count, "stiffening: one per tetrahedron");
-            std::copy(v.begin(), v.end(), h.begin() + info.primitive_offset);
+            auto half  = sc->tetrahedra().find<Float>("growth_half_life");
+            auto most  = sc->tetrahedra().find<Float>("stiffening");
+            auto start = sc->tetrahedra().find<Matrix3x3>("growth");
+            auto L     = limit->view();
+            UIPC_ASSERT(L.size() == info.primitive_count, "growth_limit: one per tetrahedron");
+            for(SizeT k = 0; k < L.size(); ++k)
+            {
+                auto  I = info.primitive_offset + k;
+                Float h = half ? half->view()[k] : 0.0;
+                Float m = most ? most->view()[k] : 1.0;
+                UIPC_ASSERT(L[k] > 1.0 && h >= 0.0 && m >= 1.0,
+                            "growth: limit {} must be > 1, half life {} >= 0, stiffening {} >= 1",
+                            L[k], h, m);
+                h_params[I] = Vector3{L[k], h, m};
+                if(start)
+                    h_growths[I] = start->view()[k];
+            }
             some = true;
         }
         if(some)
         {
-            stiffenings.resize(h.size());
-            stiffenings.view().copy_from(h.data());
-            stiffs.resize(h.size());
+            growth_params.resize(n);
+            growth_params.view().copy_from(h_params.data());
+            growths.resize(n);
+            growths.view().copy_from(h_growths.data());
+            vector<Float> ones(n, 1.0);
+            stiffs.resize(n);
+            stiffs.view().copy_from(ones.data());
+            cudaStreamSynchronize(cuda_tool::default_stream());
         }
     }
-    if(stiffs.size() > 0)
-    {
-        auto k = FiniteElementMethod_stiffen_kernel;
-        k<<<cuda_tool::best_grid_dim(n, k), cuda_tool::best_block_dim(k), 0, nullptr>>>(
-            tets.view(), xs.view(), Dm3x3_invs.view(), stiffenings.view(), stiffs.view(), n);
-    }
-    if(any || stiffs.size() > 0)
-        cudaDeviceSynchronize();  // (before the step's solve reads them, on its own streams)
+    if(growth_params.size() == 0)
+        return;
+
+    Float dt = world.scene().config().find<Float>("dt")->view()[0];
+    auto  k  = FEMGrowth_step_kernel;
+    k<<<cuda_tool::best_grid_dim(n, k), cuda_tool::best_block_dim(k), 0, cuda_tool::default_stream()>>>(
+        tets.view(),
+        xs.view(),
+        x_bars.view(),
+        growth_params.view(),
+        growths.view(),
+        Dm3x3_invs.view(),
+        rest_volumes.view(),
+        stiffs.view(),
+        dt,
+        n);
+    // (before the step's solve reads them, on its own streams)
+    cudaStreamSynchronize(cuda_tool::default_stream());
 }
 
 }  // namespace uipc::backend::cuda
