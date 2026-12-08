@@ -140,6 +140,45 @@ namespace
         Dm_invs(i)      = Dm.inverse();
         rest_volumes(i) = V;
     }
+
+    // (the largest eigenvalue of a symmetric 3x3, in closed form)
+    __device__ Float FiniteElementMethod_largest_eigenvalue(const Matrix3x3& A)
+    {
+        Float p1 = A(0, 1) * A(0, 1) + A(0, 2) * A(0, 2) + A(1, 2) * A(1, 2);
+        if(p1 <= 1e-30)
+            return fmax(A(0, 0), fmax(A(1, 1), A(2, 2)));
+        Float q  = A.trace() / 3.0;
+        Float p2 = (A(0, 0) - q) * (A(0, 0) - q) + (A(1, 1) - q) * (A(1, 1) - q)
+                   + (A(2, 2) - q) * (A(2, 2) - q) + 2.0 * p1;
+        Float     p = sqrt(p2 / 6.0);
+        Matrix3x3 B = (A - q * Matrix3x3::Identity()) / p;
+        Float     r = fmin(1.0, fmax(-1.0, B.determinant() / 2.0));
+        return q + 2.0 * p * cos(acos(r) / 3.0);
+    }
+
+    // (stiffening: each tet's stiffness factor from its largest stretch now)
+    __global__ void FiniteElementMethod_stiffen_kernel(cuda_tool::BufferView<Vector4i>  tets,
+                                                       cuda_tool::BufferView<Vector3>   xs,
+                                                       cuda_tool::BufferView<Matrix3x3> Dm_invs,
+                                                       cuda_tool::BufferView<Vector2>   stiffenings,
+                                                       cuda_tool::BufferView<Float>     stiffs,
+                                                       int                              n)
+    {
+        int i = blockIdx.x * blockDim.x + threadIdx.x;
+        if(i >= n)
+            return;
+        const Vector2& most = stiffenings(i);
+        if(most(0) == 1.0)
+        {
+            stiffs(i) = 1.0;
+            return;
+        }
+        const Vector4i& tet = tets(i);
+        Matrix3x3 F = fem::Ds(xs(tet[0]), xs(tet[1]), xs(tet[2]), xs(tet[3])) * Dm_invs(i);
+        Float     stretch = sqrt(fmax(FiniteElementMethod_largest_eigenvalue(F.transpose() * F), 0.0));
+        Float     u = fmin(1.0, fmax(0.0, (stretch - 1.0) / (most(1) - 1.0)));
+        stiffs(i)   = pow(most(0), u);
+    }
 }  // namespace
 
 REGISTER_SIM_SYSTEM(FiniteElementMethod);
@@ -1244,14 +1283,52 @@ void FiniteElementMethod::Impl::update_growth(WorldVisitor& world)
         UIPC_ASSERT(v.size() == info.primitive_count, "growth: one per tetrahedron");
         std::copy(v.begin(), v.end(), h_growths.begin() + info.primitive_offset);
     }
-    if(!any)
-        return;
-    growths.resize(h_growths.size());
-    growths.view().copy_from(h_growths.data());
-    auto k = FiniteElementMethod_grow_kernel;
-    int  n = (int)tets.size();
-    k<<<cuda_tool::best_grid_dim(n, k), cuda_tool::best_block_dim(k), 0, nullptr>>>(
-        tets.view(), x_bars.view(), growths.view(), Dm3x3_invs.view(), rest_volumes.view(), n);
+    int n = (int)tets.size();
+    if(any)
+    {
+        growths.resize(h_growths.size());
+        growths.view().copy_from(h_growths.data());
+        auto k = FiniteElementMethod_grow_kernel;
+        k<<<cuda_tool::best_grid_dim(n, k), cuda_tool::best_block_dim(k), 0, nullptr>>>(
+            tets.view(), x_bars.view(), growths.view(), Dm3x3_invs.view(), rest_volumes.view(), n);
+    }
+
+    // (stiffening: its settings read once, the first step)
+    if(!stiffening_read)
+    {
+        stiffening_read = true;
+        vector<Vector2> h(tets.size(), Vector2{1.0, 2.0});
+        bool            some = false;
+        for(auto& info : geo_infos)
+        {
+            if(info.dim_uid.dim != 3)
+                continue;
+            auto* sc = geo_slots[info.geo_slot_index]->geometry().as<geometry::SimplicialComplex>();
+            if(!sc)
+                continue;
+            auto s = sc->tetrahedra().find<Vector2>("stiffening");
+            if(!s)
+                continue;
+            auto v = s->view();
+            UIPC_ASSERT(v.size() == info.primitive_count, "stiffening: one per tetrahedron");
+            std::copy(v.begin(), v.end(), h.begin() + info.primitive_offset);
+            some = true;
+        }
+        if(some)
+        {
+            stiffenings.resize(h.size());
+            stiffenings.view().copy_from(h.data());
+            stiffs.resize(h.size());
+        }
+    }
+    if(stiffs.size() > 0)
+    {
+        auto k = FiniteElementMethod_stiffen_kernel;
+        k<<<cuda_tool::best_grid_dim(n, k), cuda_tool::best_block_dim(k), 0, nullptr>>>(
+            tets.view(), xs.view(), Dm3x3_invs.view(), stiffenings.view(), stiffs.view(), n);
+    }
+    if(any || stiffs.size() > 0)
+        cudaDeviceSynchronize();  // (before the step's solve reads them, on its own streams)
 }
 
 }  // namespace uipc::backend::cuda

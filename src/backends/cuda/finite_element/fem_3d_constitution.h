@@ -53,6 +53,8 @@ class FEM3DConstitution : public FiniteElementConstitution
         cuda_tool::CBufferView<Vector3>   x_bars() const noexcept;
         cuda_tool::CBufferView<Matrix3x3> Dm_invs() const noexcept;
         cuda_tool::CBufferView<Float>     rest_volumes() const noexcept;
+        // (each tet's stiffness factor this step, or nullptr: none)
+        const Float* stiffs() const noexcept;
         cuda_tool::CBufferView<Vector4i>  indices() const noexcept;
         const FiniteElementMethod::ConstitutionInfo& constitution_info() const noexcept;
         auto dt() const noexcept { return m_dt; }

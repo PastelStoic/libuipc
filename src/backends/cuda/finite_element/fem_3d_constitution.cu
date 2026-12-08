@@ -86,6 +86,13 @@ cuda_tool::CBufferView<Float> FEM3DConstitution::BaseInfo::rest_volumes() const 
     return m_impl->fem().rest_volumes.view(info.primitive_offset, info.primitive_count);
 }
 
+const Float* FEM3DConstitution::BaseInfo::stiffs() const noexcept
+{
+    auto& info = constitution_info();
+    auto& s    = m_impl->fem().stiffs;
+    return s.size() > 0 ? s.view(info.primitive_offset, info.primitive_count).data() : nullptr;
+}
+
 const FiniteElementMethod::ConstitutionInfo& FEM3DConstitution::BaseInfo::constitution_info() const noexcept
 {
     return m_impl->constitution_info();

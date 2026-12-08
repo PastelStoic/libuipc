@@ -200,6 +200,17 @@ class FiniteElementMethod final : public SimSystem
         void update_growth(WorldVisitor& world);
         vector<Matrix3x3>                  h_growths;
         cuda_tool::DeviceBuffer<Matrix3x3> growths;
+
+        // Stiffening: a tet geometry may carry a "stiffening"
+        // attribute on its tetrahedra (Vector2: the most its stiffness is
+        // multiplied by, and the stretch where it gets there). At the start
+        // of each step, after growth, each tet's stiffness factor is set from
+        // its largest stretch then (against its grown rest shape): 1
+        // unstretched, rising evenly in log to the most at that stretch, no
+        // further past it. Read by StableNeoHookean3D (stiffs).
+        bool                             stiffening_read = false;
+        cuda_tool::DeviceBuffer<Vector2> stiffenings;
+        cuda_tool::DeviceBuffer<Float>   stiffs;
         bool dump(DumpInfo& info);
         bool try_recover(RecoverInfo& info);
         void apply_recover(RecoverInfo& info);

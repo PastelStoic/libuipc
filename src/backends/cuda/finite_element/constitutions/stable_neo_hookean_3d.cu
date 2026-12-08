@@ -49,6 +49,7 @@ namespace
     __global__ void StableNeoHookean3D_do_compute_energy_kernel(
         cuda_tool::CBufferView<Float>     mus,
         cuda_tool::CBufferView<Float>     lambdas,
+        const Float*                      stiffs,
         cuda_tool::BufferView<Float>      energies,
         cuda_tool::CBufferView<Vector4i>  indices,
         cuda_tool::CBufferView<Vector3>   xs,
@@ -62,8 +63,9 @@ namespace
             return;
         const Vector4i&  tet    = indices(I);
         const Matrix3x3& Dm_inv = Dm_invs(I);
-        Float            mu     = mus(I);
-        Float            lambda = lambdas(I);
+        Float            k      = stiffs ? stiffs[I] : 1.0;  // (stiffening)
+        Float            mu     = mus(I) * k;
+        Float            lambda = lambdas(I) * k;
 
         const Vector3& x0 = xs(tet(0));
         const Vector3& x1 = xs(tet(1));
@@ -88,6 +90,7 @@ namespace
         int                                    I,
         cuda_tool::CBufferView<Float>          mus,
         cuda_tool::CBufferView<Float>          lambdas,
+        const Float*                           stiffs,
         cuda_tool::CBufferView<Vector4i>       indices,
         cuda_tool::CBufferView<Vector3>        xs,
         cuda_tool::CBufferView<Matrix3x3>      Dm_invs,
@@ -101,8 +104,9 @@ namespace
     {
         const Vector4i&  tet    = indices(I);
         const Matrix3x3& Dm_inv = Dm_invs(I);
-        Float            mu     = mus(I);
-        Float            lambda = lambdas(I);
+        Float            k      = stiffs ? stiffs[I] : 1.0;  // (stiffening)
+        Float            mu     = mus(I) * k;
+        Float            lambda = lambdas(I) * k;
 
         const Vector3& x0 = xs(tet(0));
         const Vector3& x1 = xs(tet(1));
@@ -231,6 +235,7 @@ namespace
     __global__ void StableNeoHookean3D_do_compute_gradient_hessian_kernel(
         cuda_tool::CBufferView<Float>          mus,
         cuda_tool::CBufferView<Float>          lambdas,
+        const Float*                           stiffs,
         cuda_tool::CBufferView<Vector4i>       indices,
         cuda_tool::CBufferView<Vector3>        xs,
         cuda_tool::CBufferView<Matrix3x3>      Dm_invs,
@@ -245,12 +250,13 @@ namespace
         if(I >= n)
             return;
         StableNeoHookean3D_gradient_hessian<false>(
-            I, mus, lambdas, indices, xs, Dm_invs, G3s, {}, {}, H3x3s, volumes, dt, gradient_only);
+            I, mus, lambdas, stiffs, indices, xs, Dm_invs, G3s, {}, {}, H3x3s, volumes, dt, gradient_only);
     }
 
     __global__ void StableNeoHookean3D_compute_direct_gradient_hessian_kernel(
         cuda_tool::CBufferView<Float>          mus,
         cuda_tool::CBufferView<Float>          lambdas,
+        const Float*                           stiffs,
         cuda_tool::CBufferView<Vector4i>       indices,
         cuda_tool::CBufferView<Vector3>        xs,
         cuda_tool::CBufferView<Matrix3x3>      Dm_invs,
@@ -265,7 +271,7 @@ namespace
         for(int I = blockIdx.x * blockDim.x + threadIdx.x; I < n;
             I += gridDim.x * blockDim.x)
             StableNeoHookean3D_gradient_hessian<true>(
-                I, mus, lambdas, indices, xs, Dm_invs, {}, direct_gradients, is_fixed, H3x3s, volumes, dt, false);
+                I, mus, lambdas, stiffs, indices, xs, Dm_invs, {}, direct_gradients, is_fixed, H3x3s, volumes, dt, false);
     }
 
     // The same, in blocks of Wide threads that still fill an SM each
@@ -279,6 +285,7 @@ namespace
         StableNeoHookean3D_compute_direct_gradient_hessian_wide_kernel(
             cuda_tool::CBufferView<Float>          mus,
             cuda_tool::CBufferView<Float>          lambdas,
+            const Float*                           stiffs,
             cuda_tool::CBufferView<Vector4i>       indices,
             cuda_tool::CBufferView<Vector3>        xs,
             cuda_tool::CBufferView<Matrix3x3>      Dm_invs,
@@ -293,7 +300,7 @@ namespace
         if(I >= n)
             return;
         StableNeoHookean3D_gradient_hessian<true>(
-            I, mus, lambdas, indices, xs, Dm_invs, {}, direct_gradients, is_fixed, H3x3s, volumes, dt, false);
+            I, mus, lambdas, stiffs, indices, xs, Dm_invs, {}, direct_gradients, is_fixed, H3x3s, volumes, dt, false);
     }
 }  // namespace
 
@@ -374,6 +381,7 @@ class StableNeoHookean3D final : public FEM3DConstitution
             k<<<cuda_tool::best_grid_dim(n, k), cuda_tool::best_block_dim(k), 0, info.stream()>>>(
                 mus.cview(),
                 lambdas.cview(),
+                info.stiffs(),
                 info.energies(),
                 info.indices(),
                 info.xs(),
@@ -421,6 +429,7 @@ class StableNeoHookean3D final : public FEM3DConstitution
                     w<<<(n + wide - 1) / wide, wide, 0, info.stream()>>>(
                         mus.cview(),
                         lambdas.cview(),
+                        info.stiffs(),
                         info.indices(),
                         info.xs(),
                         info.Dm_invs(),
@@ -438,6 +447,7 @@ class StableNeoHookean3D final : public FEM3DConstitution
             k<<<grid, cuda_tool::best_block_dim(d), 0, info.stream()>>>(
                 mus.cview(),
                 lambdas.cview(),
+                info.stiffs(),
                 info.indices(),
                 info.xs(),
                 info.Dm_invs(),
@@ -456,6 +466,7 @@ class StableNeoHookean3D final : public FEM3DConstitution
             k<<<cuda_tool::best_grid_dim(n, k), cuda_tool::best_block_dim(k), 0, info.stream()>>>(
                 mus.cview(),
                 lambdas.cview(),
+                info.stiffs(),
                 info.indices(),
                 info.xs(),
                 info.Dm_invs(),
