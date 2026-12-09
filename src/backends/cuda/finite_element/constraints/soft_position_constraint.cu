@@ -29,12 +29,33 @@ namespace uipc::backend::cuda
 {
 namespace
 {
+    // The spring's stretch: x - aim, or, when the vertex has a direction n
+    // (aim_direction, nonzero), only its part along n while x is behind the
+    // plane through the aim square to n (a one-sided wall the vertex may
+    // leave freely along n), else nothing. n_out: the unit direction (zero
+    // for a plain spring).
+    __device__ inline Vector3 soft_position_stretch(const Vector3& dx,
+                                                    const Vector3& dir,
+                                                    Vector3&       n_out)
+    {
+        Float nn = dir.squaredNorm();
+        if(nn <= 0.0)
+        {
+            n_out = Vector3::Zero();
+            return dx;
+        }
+        n_out   = dir / sqrt(nn);
+        Float d = dx.dot(n_out);
+        return d < 0.0 ? Vector3(d * n_out) : Vector3(Vector3::Zero());
+    }
+
     __global__ void SoftPositionConstraint_do_compute_energy_kernel(
         Float                           substep_ratio,
         cuda_tool::BufferView<IndexT>   indices,
         cuda_tool::CBufferView<Vector3> xs,
         cuda_tool::CBufferView<Vector3> x_prevs,
         cuda_tool::BufferView<Vector3>  aim_positions,
+        cuda_tool::BufferView<Vector3>  aim_directions,
         cuda_tool::BufferView<Float>    strength_ratio,
         cuda_tool::CBufferView<Float>   masses,
         cuda_tool::BufferView<Float>    energies,
@@ -58,7 +79,8 @@ namespace
             Vector3 aim_x  = lerp(x_prev, aim_positions(I), substep_ratio);
             Float   m      = masses(i);
             Float   s      = strength_ratio(I);
-            Vector3 dx     = x - aim_x;
+            Vector3 n;
+            Vector3 dx = soft_position_stretch(x - aim_x, aim_directions(I), n);
 
             E = 0.5 * s * m * dx.dot(dx);
         }
@@ -70,6 +92,7 @@ namespace
         cuda_tool::CBufferView<Vector3>        xs,
         cuda_tool::CBufferView<Vector3>        x_prevs,
         cuda_tool::BufferView<Vector3>         aim_positions,
+        cuda_tool::BufferView<Vector3>         aim_directions,
         cuda_tool::BufferView<Float>           strength_ratio,
         cuda_tool::CBufferView<Float>          masses,
         cuda_tool::DoubletVectorView<Float, 3> gradients,
@@ -92,7 +115,8 @@ namespace
             Vector3 aim_x  = lerp(x_prev, aim_positions(I), substep_ratio);
             Float   m      = masses(i);
             Float   s      = strength_ratio(I);
-            Vector3 dx     = x - aim_x;
+            Vector3 n;
+            Vector3 dx = soft_position_stretch(x - aim_x, aim_directions(I), n);
 
             G = s * m * dx;
         }
@@ -101,7 +125,12 @@ namespace
     }
 
     __global__ void SoftPositionConstraint_do_compute_gradient_hessian_k2_kernel(
+        Float                                  substep_ratio,
         cuda_tool::BufferView<IndexT>          indices,
+        cuda_tool::CBufferView<Vector3>        xs,
+        cuda_tool::CBufferView<Vector3>        x_prevs,
+        cuda_tool::BufferView<Vector3>         aim_positions,
+        cuda_tool::BufferView<Vector3>         aim_directions,
         cuda_tool::BufferView<Float>           strength_ratio,
         cuda_tool::CBufferView<Float>          masses,
         cuda_tool::TripletMatrixView<Float, 3> hessians,
@@ -120,9 +149,17 @@ namespace
         }
         else
         {
-            Float m = masses(i);
-            Float s = strength_ratio(I);
-            H       = s * m * Matrix3x3::Identity();
+            Float   m      = masses(i);
+            Float   s      = strength_ratio(I);
+            Vector3 aim_x  = lerp(x_prevs(i), aim_positions(I), substep_ratio);
+            Vector3 n;
+            Vector3 dx = soft_position_stretch(xs(i) - aim_x, aim_directions(I), n);
+            if(n.squaredNorm() == 0.0)
+                H = s * m * Matrix3x3::Identity();
+            else if(dx.squaredNorm() > 0.0)
+                H = s * m * n * n.transpose();
+            else
+                H = Matrix3x3::Zero();
         }
         hessians(I).write(i, i, H);
     }
@@ -137,10 +174,12 @@ class SoftPositionConstraint final : public FiniteElementConstraint
 
     vector<IndexT>  h_constrained_vertices;
     vector<Vector3> h_aim_positions;
+    vector<Vector3> h_aim_directions;
     vector<Float>   h_strength_ratios;
 
     cuda_tool::DeviceBuffer<IndexT>  constrained_vertices;
     cuda_tool::DeviceBuffer<Vector3> aim_positions;
+    cuda_tool::DeviceBuffer<Vector3> aim_directions;
     cuda_tool::DeviceBuffer<Float>   strength_ratios;
 
     void do_build(BuildInfo& info) override {}
@@ -161,9 +200,12 @@ class SoftPositionConstraint final : public FiniteElementConstraint
         // clear
         h_constrained_vertices.clear();
         h_aim_positions.clear();
+        h_aim_directions.clear();
         h_strength_ratios.clear();
 
         IndexT current_vertex_offset = 0;
+        // (each geometry's optional "aim_direction": a one-sided wall)
+        span<const Vector3> current_directions;
         info.for_each(
             geo_slots,
             [&](geometry::SimplicialComplex& sc)
@@ -175,6 +217,9 @@ class SoftPositionConstraint final : public FiniteElementConstraint
                 auto is_constrained = sc.vertices().find<IndexT>(builtin::is_constrained);
                 auto aim_pos = sc.vertices().find<Vector3>(builtin::aim_position);
                 auto strength_ratio = sc.vertices().find<Float>("strength_ratio");
+                auto aim_dir = sc.vertices().find<Vector3>("aim_direction");
+                current_directions =
+                    aim_dir ? aim_dir->view() : span<const Vector3>{};
 
                 return zip(is_constrained->view(),
                            aim_pos->view(),
@@ -190,6 +235,10 @@ class SoftPositionConstraint final : public FiniteElementConstraint
                 {
                     h_constrained_vertices.push_back(vI);
                     h_aim_positions.push_back(aim_pos);
+                    h_aim_directions.push_back(
+                        current_directions.empty() ?
+                            Vector3(Vector3::Zero()) :
+                            Vector3(current_directions[I.local_index()]));
                     h_strength_ratios.push_back(strength);
                 }
             });
@@ -199,6 +248,9 @@ class SoftPositionConstraint final : public FiniteElementConstraint
 
         aim_positions.resize(h_aim_positions.size());
         aim_positions.view().copy_from(h_aim_positions.data());
+
+        aim_directions.resize(h_aim_directions.size());
+        aim_directions.view().copy_from(h_aim_directions.data());
 
         strength_ratios.resize(h_strength_ratios.size());
         strength_ratios.view().copy_from(h_strength_ratios.data());
@@ -227,6 +279,7 @@ class SoftPositionConstraint final : public FiniteElementConstraint
                 info.xs(),
                 info.x_prevs(),
                 aim_positions.view(),
+                aim_directions.view(),
                 strength_ratios.view(),
                 info.masses(),
                 info.energies(),
@@ -247,6 +300,7 @@ class SoftPositionConstraint final : public FiniteElementConstraint
                 info.xs(),
                 info.x_prevs(),
                 aim_positions.view(),
+                aim_directions.view(),
                 strength_ratios.view(),
                 info.masses(),
                 info.gradients(),
@@ -261,7 +315,12 @@ class SoftPositionConstraint final : public FiniteElementConstraint
         {
             auto k = SoftPositionConstraint_do_compute_gradient_hessian_k2_kernel;
             k<<<cuda_tool::best_grid_dim(n, k), cuda_tool::best_block_dim(k), 0, info.stream()>>>(
+                info.substep_ratio(),
                 constrained_vertices.view(),
+                info.xs(),
+                info.x_prevs(),
+                aim_positions.view(),
+                aim_directions.view(),
                 strength_ratios.view(),
                 info.masses(),
                 info.hessians(),
